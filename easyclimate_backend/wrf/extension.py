@@ -2,6 +2,7 @@ from __future__ import (absolute_import, division, print_function)
 
 import numpy as np
 
+from ._kernel_dispatch import wrf_kernel
 from .constants import Constants, default_fill
 
 from ._wrf import (dcomputetk, dinterp3dz, dinterp2dxy, dinterp1d,
@@ -69,6 +70,11 @@ class DiagnosticError(Exception):
         raise self.__class__(message)
 
 
+def _diagnostic_message_buffer():
+    # f2py needs one writable string long enough for the Fortran internal write.
+    return np.array(b" " * Constants.ERRLEN, dtype=f"S{Constants.ERRLEN}")
+
+
 # The routines below are thin wrappers around the Fortran functions.  These
 # are not meant to be called by end users.  Use the public API instead for
 # that purpose.
@@ -90,12 +96,8 @@ def _interpz3d(field3d, z, desiredloc, missingval, outview=None):
         outshape = field3d.shape[0:2] + desiredloc.shape
         outview = np.empty(outshape, np.float64, order="F")
 
-    result = dinterp3dz(field3d,
-                        outview,
-                        z,
-                        desiredloc,
-                        missingval)
-    return result
+    kernel = wrf_kernel(dinterp3dz, "wrf_dinterp3dz")
+    return kernel(field3d, outview, z, desiredloc, missingval)
 
 
 @check_interplevel_args(is2dlev=True)
@@ -111,12 +113,8 @@ def _interpz3d_lev2d(field3d, z, lev2d, missingval, outview=None):
     if outview is None:
         outview = np.empty(field3d.shape[0:2], np.float64, order="F")
 
-    result = dinterp3dz_2dlev(field3d,
-                              outview,
-                              z,
-                              lev2d,
-                              missingval)
-    return result
+    kernel = wrf_kernel(dinterp3dz_2dlev)
+    return kernel(field3d, outview, z, lev2d, missingval)
 
 
 @check_args(0, 3, (3, ))
@@ -134,10 +132,8 @@ def _interp2dxy(field3d, xy, outview=None):
         outview = np.empty((xy.shape[-1], field3d.shape[-1]), np.float64,
                            order="F")
 
-    result = dinterp2dxy(field3d,
-                         outview,
-                         xy)
-    return result
+    kernel = wrf_kernel(dinterp2dxy, "wrf_dinterp2dxy")
+    return kernel(field3d, outview, xy)
 
 
 @check_args(0, 1, (1, 1, None, None))
@@ -153,13 +149,8 @@ def _interp1d(v_in, z_in, z_out, missingval, outview=None):
     if outview is None:
         outview = np.empty_like(z_out)
 
-    result = dinterp1d(v_in,
-                       outview,
-                       z_in,
-                       z_out,
-                       missingval)
-
-    return result
+    kernel = wrf_kernel(dinterp1d, "wrf_dinterp1d")
+    return kernel(v_in, outview, z_in, z_out, missingval)
 
 
 @left_iteration(3, combine_dims([(3, 0), (1, 0)]),
@@ -225,29 +216,25 @@ def _slp(z, t, p, q, outview=None):
     Located in wrf_user.f90.
 
     """
-    t_surf = np.zeros(z.shape[0:2], np.float64, order="F")
-    t_sea_level = np.zeros(z.shape[0:2], np.float64, order="F")
-    level = np.zeros(z.shape[0:2], np.int32, order="F")
-
     if outview is None:
         outview = np.empty(z.shape[0:2], np.float64, order="F")
 
-    errstat = np.array(0)
-    errmsg = np.zeros(Constants.ERRLEN, "c")
+    kernel = wrf_kernel(dcomputeseaprs, "wrf_dcomputeseaprs")
+    if kernel is not dcomputeseaprs:
+        result, error = kernel(z, t, p, q, outview)
+        if error is not None:
+            raise DiagnosticError(error)
+        return result
 
-    result = dcomputeseaprs(z,
-                            t,
-                            p,
-                            q,
-                            outview,
-                            t_sea_level,
-                            t_surf,
-                            level,
-                            errstat=errstat,
-                            errmsg=errmsg)
+    t_surf = np.zeros(z.shape[0:2], np.float64, order="F")
+    t_sea_level = np.zeros(z.shape[0:2], np.float64, order="F")
+    level = np.zeros(z.shape[0:2], np.int32, order="F")
+    errstat = np.array(0)
+    errmsg = _diagnostic_message_buffer()
+    result = kernel(z, t, p, q, outview, t_sea_level, t_surf, level, errstat, errmsg)
 
     if int(errstat) != 0:
-        raise DiagnosticError("".join(npbytes_to_str(errmsg)).strip())
+        raise DiagnosticError(errmsg.item().decode().strip())
 
     return result
 
@@ -266,12 +253,11 @@ def _tk(pressure, theta, outview=None):
     shape = pressure.shape
     if outview is None:
         outview = np.empty_like(pressure)
-    result = dcomputetk(outview.ravel(order="A"),
-                        pressure.ravel(order="A"),
-                        theta.ravel(order="A"))
-    result = np.reshape(result, shape, order="F")
-
-    return result
+    kernel = wrf_kernel(dcomputetk, "wrf_dcomputetk")
+    result = kernel(
+        outview.ravel(order="A"), pressure.ravel(order="A"), theta.ravel(order="A")
+    )
+    return np.reshape(result, shape, order="F")
 
 
 @check_args(0, 2, (2, 2))
@@ -288,9 +274,10 @@ def _td(pressure, qv_in, outview=None):
     if outview is None:
         outview = np.empty_like(pressure)
 
-    result = dcomputetd(outview.ravel(order="A"),
-                        pressure.ravel(order="A"),
-                        qv_in.ravel(order="A"))
+    kernel = wrf_kernel(dcomputetd, "wrf_dcomputetd")
+    result = kernel(
+        outview.ravel(order="A"), pressure.ravel(order="A"), qv_in.ravel(order="A")
+    )
     result = np.reshape(result, shape, order="F")
 
     return result
@@ -390,14 +377,10 @@ def _eth(qv, tk, p, outview=None):
 
     """
     if outview is None:
-        outview = np.empty_like(qv)
+        outview = np.empty(qv.shape, np.float64, order="F")
 
-    result = deqthecalc(qv,
-                        tk,
-                        p,
-                        outview)
-
-    return result
+    kernel = wrf_kernel(deqthecalc, "wrf_deqthecalc")
+    return kernel(qv, tk, p, outview)
 
 
 @uvmet_left_iter()
@@ -636,13 +619,19 @@ def _cape(p_hpa, tk, qv, ht, ter, sfp, missing, i3dflag, ter_follow,
     if cinview is None:
         cinview = np.zeros(p_hpa.shape[0:3], p_hpa.dtype, order="F")
 
-    errstat = np.array(0)
-    errmsg = np.zeros(Constants.ERRLEN, "c")
+    cape_routine = (
+        wrf_kernel(dcapecalc3d, "wrf_dcapecalc3d") if i3dflag else dcapecalc2d
+    )
+    if i3dflag and cape_routine is not dcapecalc3d:
+        cape, cin, error = cape_routine(
+            p_hpa, tk, qv, ht, capeview, cinview, missing, psafile
+        )
+        if error is not None:
+            raise DiagnosticError(error)
+        return cape, cin
 
-    if i3dflag:
-        cape_routine = dcapecalc3d
-    else:
-        cape_routine = dcapecalc2d
+    errstat = np.array(0)
+    errmsg = np.array(b" " * Constants.ERRLEN, dtype=f"S{Constants.ERRLEN}")
 
     # Work arrays
     k_left_shape = (p_hpa.shape[2], p_hpa.shape[0], p_hpa.shape[1])
@@ -673,7 +662,7 @@ def _cape(p_hpa, tk, qv, ht, ter, sfp, missing, i3dflag, ter_follow,
                           errmsg)
 
     if int(errstat) != 0:
-        raise DiagnosticError("".join(npbytes_to_str(errmsg)).strip())
+        raise DiagnosticError(errmsg.item().decode().strip())
 
     return result
 
@@ -725,8 +714,17 @@ def _lltoxy(map_proj, truelat1, truelat2, stdlon,
     if outview is None:
         outview = np.zeros((2), dtype=np.float64, order="F")
 
+    if map_proj == 1:
+        kernel = wrf_kernel(dlltoij, "wrf_lambert_to_grid")
+        if kernel is not dlltoij:
+            parameters = _lambert_parameters(
+                truelat1, truelat2, stdlon, lat1, lon1, known_x, known_y, dx
+            )
+            outview[:] = kernel(parameters, lat, lon)
+            return outview
+
     errstat = np.array(0)
-    errmsg = np.zeros(Constants.ERRLEN, "c")
+    errmsg = _diagnostic_message_buffer()
 
     result = dlltoij(map_proj,
                      truelat1,
@@ -749,7 +747,7 @@ def _lltoxy(map_proj, truelat1, truelat2, stdlon,
                      errmsg)
 
     if int(errstat) != 0:
-        raise DiagnosticError("".join(npbytes_to_str(errmsg)).strip())
+        raise DiagnosticError(errmsg.item().decode().strip())
 
     return result
 
@@ -765,8 +763,17 @@ def _xytoll(map_proj, truelat1, truelat2, stdlon, lat1, lon1,
     if outview is None:
         outview = np.zeros((2), dtype=np.float64, order="F")
 
+    if map_proj == 1:
+        kernel = wrf_kernel(dijtoll, "wrf_lambert_to_latlon")
+        if kernel is not dijtoll:
+            parameters = _lambert_parameters(
+                truelat1, truelat2, stdlon, lat1, lon1, known_x, known_y, dx
+            )
+            outview[:] = kernel(parameters, x, y)
+            return outview
+
     errstat = np.array(0)
-    errmsg = np.zeros(Constants.ERRLEN, "c")
+    errmsg = _diagnostic_message_buffer()
 
     result = dijtoll(map_proj,
                      truelat1,
@@ -789,9 +796,22 @@ def _xytoll(map_proj, truelat1, truelat2, stdlon, lat1, lon1,
                      errmsg)
 
     if int(errstat) != 0:
-        raise DiagnosticError("".join(npbytes_to_str(errmsg)).strip())
+        raise DiagnosticError(errmsg.item().decode().strip())
 
     return result
+
+
+def _lambert_parameters(truelat1, truelat2, stdlon, lat1, lon1, known_x, known_y, dx):
+    return (
+        truelat1,
+        truelat2,
+        stdlon,
+        np.asarray(lat1).item(),
+        np.asarray(lon1).item(),
+        known_x,
+        known_y,
+        dx,
+    )
 
 
 @check_args(0, 3, (3, 3, 3, 3, 3, 3, 2))
@@ -846,17 +866,14 @@ def _smooth2d(field, passes, cenweight, outview=None):
         missing = default_fill(np.float64)
 
     if outview is None:
-        outview = field.copy(order="A")
+        outview = field.copy(order="F")
     else:
         outview[:] = field[:]
 
     field_tmp = np.zeros(outview.shape, outview.dtype, order="F")
 
-    dfilter2d(outview,
-              field_tmp,
-              passes,
-              missing,
-              cenweight)
+    kernel = wrf_kernel(dfilter2d, "wrf_dfilter2d")
+    kernel(outview, field_tmp, passes, missing, cenweight)
 
     return outview
 
@@ -873,20 +890,13 @@ def _monotonic(var, lvprs, coriolis, idir, delta, icorsw, outview=None):
     """
     # If icorsw is not 0, then the input variable might get modified by the
     # fortran routine.  We don't want this, so make a copy and pass that on.
-    var = var.copy(order="A") if icorsw != 0 else var
+    var = var.copy(order="F") if icorsw != 0 else var
 
     if outview is None:
-        outview = np.empty_like(var)
+        outview = np.empty(var.shape, np.float64, order="F")
 
-    result = wrf_monotonic(outview,
-                           var,
-                           lvprs,
-                           coriolis,
-                           idir,
-                           delta,
-                           icorsw)
-
-    return result
+    kernel = wrf_kernel(wrf_monotonic, "wrf_monotonic")
+    return kernel(outview, var, lvprs, coriolis, idir, delta, icorsw)
 
 
 # Output shape is interp_levels.shape + field.shape[-2:]
@@ -908,12 +918,22 @@ def _vintrp(field, pres, tk, qvp, ght, terrain, sfp, smsfp,
         outdims = field.shape[0:2] + interp_levels.shape
         outview = np.empty(outdims, field.dtype, order="F")
 
+    rust_name = "wrf_vintrp_thermal" if vcor in (4, 5) and icase == 0 else None
+    kernel = wrf_kernel(wrf_vintrp, rust_name)
+    if kernel is not wrf_vintrp:
+        result, error = kernel(
+            field, outview, vcarray, interp_levels, extrap != 0, logp == 1, missing
+        )
+        if error is not None:
+            raise DiagnosticError(error)
+        return result
+
     tempout = np.zeros(field.shape[0:2], np.float64, order="F")
 
     errstat = np.array(0)
-    errmsg = np.zeros(Constants.ERRLEN, "c")
+    errmsg = np.array(b" " * Constants.ERRLEN, dtype=f"S{Constants.ERRLEN}")
 
-    result = wrf_vintrp(field,
+    result = kernel(field,
                         outview,
                         pres,
                         tk,
@@ -934,7 +954,7 @@ def _vintrp(field, pres, tk, qvp, ght, terrain, sfp, smsfp,
                         errmsg)
 
     if int(errstat) != 0:
-        raise DiagnosticError("".join(npbytes_to_str(errmsg)).strip())
+        raise DiagnosticError(errmsg.item().decode().strip())
 
     return result
 
