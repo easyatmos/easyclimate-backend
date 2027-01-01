@@ -1,2 +1,2 @@
 # easyclimate_backend/version.py
-__version__ = "2026.12.0"
+__version__ = "2027.1.0"
